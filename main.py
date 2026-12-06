@@ -42,6 +42,58 @@ from backend.main import app
 
 PORT = 8765
 
+def _find_cord_window():
+    import ctypes
+    user32 = ctypes.windll.user32
+    hwnd = user32.FindWindowW(None, "Cord Player")
+    if hwnd and user32.IsWindowVisible(hwnd):
+        return hwnd
+    return 0
+
+
+def _terminate_stale_cord_processes():
+    """Terminate leftover headless Cord Player.exe processes (without spawning a console window)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    TH32CS_SNAPPROCESS = 0x00000002
+    PROCESS_TERMINATE = 0x0001
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snap == ctypes.c_void_p(-1).value:
+        return
+    try:
+        pe = PROCESSENTRY32W()
+        pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        my_pid = os.getpid()
+        if kernel32.Process32FirstW(snap, ctypes.byref(pe)):
+            while True:
+                if pe.szExeFile.lower() == "cord player.exe" and pe.th32ProcessID != my_pid:
+                    hproc = kernel32.OpenProcess(PROCESS_TERMINATE, False, pe.th32ProcessID)
+                    if hproc:
+                        kernel32.TerminateProcess(hproc, 0)
+                        kernel32.CloseHandle(hproc)
+                if not kernel32.Process32NextW(snap, ctypes.byref(pe)):
+                    break
+    finally:
+        kernel32.CloseHandle(snap)
+
+
 def acquire_single_instance_lock():
     if sys.platform == "win32":
         try:
@@ -50,19 +102,39 @@ def acquire_single_instance_lock():
             user32 = ctypes.windll.user32
             mutex = kernel32.CreateMutexW(None, False, "CordPlayerSingleInstanceMutex")
             if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-                hwnd = user32.FindWindowW(None, "Cord Player")
-                if hwnd:
-                    user32.ShowWindow(hwnd, 9)  # SW_RESTORE
-                    user32.SetForegroundWindow(hwnd)
-                return None
+                # Wait briefly in case an instance is mid-startup
+                for _ in range(15):
+                    hwnd = _find_cord_window()
+                    if hwnd:
+                        user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+                        user32.SetForegroundWindow(hwnd)
+                        kernel32.CloseHandle(mutex)
+                        return None
+                    time.sleep(0.1)
+
+                # Existing process has no visible window (headless zombie) — clean it up and take over
+                kernel32.CloseHandle(mutex)
+                _terminate_stale_cord_processes()
+                time.sleep(0.3)
+                mutex = kernel32.CreateMutexW(None, False, "CordPlayerSingleInstanceMutex")
             return mutex
         except Exception:
             pass
     return True
 
+
 def is_port_in_use(port: int) -> bool:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         return s.connect_ex(('127.0.0.1', port)) == 0
+
+
+def wait_for_port(port: int, timeout: float = 10.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if is_port_in_use(port):
+            return True
+        time.sleep(0.05)
+    return False
 
 def start_server():
     uvicorn.run(app, host="127.0.0.1", port=PORT, log_level="warning")
@@ -98,16 +170,34 @@ class WindowAPI:
 
     def close(self):
         if self._window:
-            self._window.destroy()
+            try:
+                self._window.hide()
+            except Exception:
+                pass
+            threading.Timer(0.15, os._exit, args=(0,)).start()
+            try:
+                self._window.destroy()
+            except Exception:
+                os._exit(0)
 
     def is_standalone(self):
         return True
 
-def make_window_resizable(title: str):
+_WNDPROC_REFS = []
+
+
+def apply_frameless_resize_fix(window):
+    """Enable native resize/snap & Win11 rounded corners without DWM's 7px top border gap."""
     if sys.platform != "win32":
         return
     import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    dwmapi = ctypes.windll.dwmapi
+
     GWL_STYLE = -16
+    GWLP_WNDPROC = -4
     WS_THICKFRAME = 0x00040000
     WS_MINIMIZEBOX = 0x00020000
     WS_MAXIMIZEBOX = 0x00010000
@@ -115,19 +205,68 @@ def make_window_resizable(title: str):
     SWP_NOSIZE = 0x0001
     SWP_NOZORDER = 0x0004
     SWP_FRAMECHANGED = 0x0020
+    WM_NCCALCSIZE = 0x0083
+    MONITOR_DEFAULTTONEAREST = 2
 
-    for _ in range(25):
-        time.sleep(0.1)
-        hwnd = ctypes.windll.user32.FindWindowW(None, title)
-        if hwnd:
-            style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_STYLE)
-            style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
-            ctypes.windll.user32.SetWindowLongW(hwnd, GWL_STYLE, style)
-            ctypes.windll.user32.SetWindowPos(
-                hwnd, 0, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED
-            )
-            break
+    class NCCALCSIZE_PARAMS(ctypes.Structure):
+        _fields_ = [("rgrc", wintypes.RECT * 3), ("lppos", ctypes.c_void_p)]
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", wintypes.RECT),
+            ("rcWork", wintypes.RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    hwnd = None
+    if hasattr(window, "native") and window.native is not None:
+        hwnd = window.native.Handle.ToInt32()
+    if not hwnd:
+        hwnd = user32.FindWindowW(None, "Cord Player")
+    if not hwnd:
+        return
+
+    # Windows 11 native rounded corners (DWMWA_WINDOW_CORNER_PREFERENCE = 33, DWMWCP_ROUND = 2)
+    try:
+        pref = ctypes.c_int(2)
+        dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(pref), ctypes.sizeof(pref))
+    except Exception:
+        pass
+
+    SetWindowLongPtrW = user32.SetWindowLongPtrW
+    CallWindowProcW = user32.CallWindowProcW
+    SetWindowLongPtrW.restype = ctypes.c_void_p
+    SetWindowLongPtrW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+    CallWindowProcW.restype = ctypes.c_ssize_t
+    CallWindowProcW.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+    WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+    old_proc_box = [None]
+
+    def custom_wnd_proc(h, msg, wparam, lparam):
+        if msg == WM_NCCALCSIZE and wparam == 1:
+            if user32.IsZoomed(h):
+                params = ctypes.cast(lparam, ctypes.POINTER(NCCALCSIZE_PARAMS)).contents
+                hmon = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+                mi = MONITORINFO()
+                mi.cbSize = ctypes.sizeof(MONITORINFO)
+                if hmon and user32.GetMonitorInfoW(hmon, ctypes.byref(mi)):
+                    params.rgrc[0] = mi.rcWork
+            return 0
+        return CallWindowProcW(old_proc_box[0], h, msg, wparam, lparam)
+
+    proc_cb = WNDPROC(custom_wnd_proc)
+    _WNDPROC_REFS.append(proc_cb)
+    old_proc_box[0] = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ctypes.cast(proc_cb, ctypes.c_void_p))
+
+    style = user32.GetWindowLongW(hwnd, GWL_STYLE)
+    style |= WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX
+    user32.SetWindowLongW(hwnd, GWL_STYLE, style)
+    user32.SetWindowPos(
+        hwnd, 0, 0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+    )
 
 def launch_pywebview(url: str):
     import webview
@@ -179,10 +318,16 @@ def launch_pywebview(url: str):
         except Exception:
             pass
 
+    def on_shown():
+        apply_frameless_resize_fix(window)
+
+    def on_closed():
+        threading.Timer(0.15, os._exit, args=(0,)).start()
+
+    window.events.shown += on_shown
+    window.events.closed += on_closed
     window.events.maximized += on_maximized
     window.events.restored += on_restored
-
-    threading.Thread(target=make_window_resizable, args=("Cord Player",), daemon=True).start()
 
     webview.start(gui='edgechromium', private_mode=False, storage_path=wv_data_dir)
 
@@ -262,7 +407,7 @@ def main():
     if not is_port_in_use(PORT):
         server_thread = threading.Thread(target=start_server, daemon=True)
         server_thread.start()
-        time.sleep(0.8)
+        wait_for_port(PORT, timeout=10.0)
 
     launch_window()
     os._exit(0)
