@@ -2,7 +2,9 @@ import sys
 import os
 import json
 import shutil
+import socket
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import aiohttp
 from pathlib import Path
 from fastapi import FastAPI, Query, HTTPException, Request
@@ -16,6 +18,15 @@ from backend.lyrics import lyrics_service
 from backend.discord_rpc import discord_rpc
 
 app = FastAPI(title="Cord Player API", version="2.5.0")
+
+@app.middleware("http")
+async def disable_frontend_cache(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
 
 app.add_middleware(
     CORSMiddleware,
@@ -94,6 +105,35 @@ async def get_stream(video_id: str):
         raise HTTPException(status_code=500, detail=stream_info['error'])
     return stream_info
 
+_http_session: aiohttp.ClientSession | None = None
+_prefetch_pool = ThreadPoolExecutor(max_workers=3)
+
+
+async def _get_http_session() -> aiohttp.ClientSession:
+    global _http_session
+    if _http_session is None or _http_session.closed:
+        connector = aiohttp.TCPConnector(family=socket.AF_INET, limit=32, ttl_dns_cache=300)
+        _http_session = aiohttp.ClientSession(
+            connector=connector,
+            timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=30),
+        )
+    return _http_session
+
+
+class PrefetchRequest(BaseModel):
+    ids: list[str] = []
+
+
+@app.post("/api/prefetch")
+async def prefetch_streams(req: PrefetchRequest):
+    loop = asyncio.get_event_loop()
+    targets = [vid.strip() for vid in (req.ids or []) if vid and isinstance(vid, str)][:4]
+    for vid in targets:
+        if vid not in yt_service._stream_cache:
+            loop.run_in_executor(_prefetch_pool, yt_service.get_stream_url, vid)
+    return {"queued": len(targets)}
+
+
 @app.get("/api/audio/{video_id}")
 @app.head("/api/audio/{video_id}")
 async def stream_audio_proxy(video_id: str, request: Request):
@@ -107,12 +147,13 @@ async def stream_audio_proxy(video_id: str, request: Request):
     stream_info = await loop.run_in_executor(None, yt_service.get_stream_url, video_id)
     if 'error' in stream_info or not stream_info.get('stream_url'):
         raise HTTPException(status_code=500, detail="Could not get stream URL")
-    
+
     target_url = stream_info['stream_url']
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-        'Referer': 'https://music.youtube.com/'
-    }
+    headers = dict(stream_info.get('http_headers') or {})
+    headers.setdefault(
+        'User-Agent',
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    )
     range_header = request.headers.get('Range')
     if range_header:
         headers['Range'] = range_header
@@ -124,9 +165,17 @@ async def stream_audio_proxy(video_id: str, request: Request):
             'Access-Control-Allow-Origin': '*',
         })
 
-    client = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None))
+    session = await _get_http_session()
+    resp = None
     try:
-        resp = await client.get(target_url, headers=headers)
+        resp = await session.get(target_url, headers=headers)
+        if resp.status in (403, 410):
+            resp.release()
+            yt_service._stream_cache.pop(video_id, None)
+            stream_info = await loop.run_in_executor(None, yt_service.get_stream_url, video_id)
+            target_url = stream_info.get('stream_url') or target_url
+            resp = await session.get(target_url, headers=headers)
+
         raw_ctype = resp.headers.get('Content-Type', 'audio/mp4')
         if 'video/' in raw_ctype:
             ctype = raw_ctype.replace('video/', 'audio/')
@@ -149,7 +198,7 @@ async def stream_audio_proxy(video_id: str, request: Request):
                 async for chunk in resp.content.iter_chunked(64 * 1024):
                     yield chunk
             finally:
-                await client.close()
+                resp.release()
 
         return StreamingResponse(
             _stream(),
@@ -157,7 +206,8 @@ async def stream_audio_proxy(video_id: str, request: Request):
             headers=response_headers
         )
     except Exception as e:
-        await client.close()
+        if resp is not None:
+            resp.release()
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.get("/api/explore")

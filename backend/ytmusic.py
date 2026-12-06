@@ -1,4 +1,5 @@
 import os
+import threading
 import time
 from typing import Dict, Any, List, Optional
 from ytmusicapi import YTMusic
@@ -26,8 +27,10 @@ class YTMusicService:
     def __init__(self):
         self.ytm = YTMusic()
         self._stream_cache: Dict[str, Dict[str, Any]] = {}
+        self._stream_locks: Dict[str, threading.Lock] = {}
+        self._meta_lock = threading.Lock()
         self.ydl_opts = {
-            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+            'format': 'bestaudio/best',
             'quiet': True,
             'skip_download': True,
             'extract_flat': False,
@@ -36,7 +39,16 @@ class YTMusicService:
             'logtostderr': False,
             'no_warnings': True,
             'source_address': '0.0.0.0',
-            'extractor_args': {'youtube': {'player_client': ['android', 'ios', 'web']}},
+            'socket_timeout': 10,
+        }
+        self._fallback_ydl_opts = {
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+            'quiet': True,
+            'skip_download': True,
+            'nocheckcertificate': True,
+            'ignoreerrors': False,
+            'no_warnings': True,
+            'source_address': '0.0.0.0',
             'socket_timeout': 10,
         }
 
@@ -418,41 +430,62 @@ class YTMusicService:
             'top_songs': artist_data.get('top_songs', [])
         }
 
+    def _get_vid_lock(self, video_id: str) -> threading.Lock:
+        with self._meta_lock:
+            lock = self._stream_locks.get(video_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._stream_locks[video_id] = lock
+            return lock
+
     def get_stream_url(self, video_id: str) -> Dict[str, Any]:
-        """Extract direct audio stream URL with caching."""
+        """Extract direct audio stream URL with per-video deduplication & caching."""
         now = time.time()
-        if video_id in self._stream_cache:
-            entry = self._stream_cache[video_id]
-            if now < entry.get('expires_at', 0):
+        entry = self._stream_cache.get(video_id)
+        if entry and now < entry.get('expires_at', 0):
+            return entry
+
+        with self._get_vid_lock(video_id):
+            now = time.time()
+            entry = self._stream_cache.get(video_id)
+            if entry and now < entry.get('expires_at', 0):
                 return entry
 
-        url = f"https://www.youtube.com/watch?v={video_id}"
-        try:
-            with yt_dlp.YoutubeDL(self.ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                stream_url = info.get('url')
-                ext = info.get('ext', 'm4a')
-                bitrate = info.get('abr') or info.get('tbr') or 128
-                title = info.get('title', '')
-                uploader = info.get('uploader', '')
-                thumbnail = info.get('thumbnail') or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
-                duration = info.get('duration', 0)
+            url = f"https://www.youtube.com/watch?v={video_id}"
+            last_err = None
+            for opts in (self.ydl_opts, self._fallback_ydl_opts):
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        info = ydl.extract_info(url, download=False)
+                        stream_url = info.get('url')
+                        if not stream_url:
+                            continue
+                        ext = info.get('ext', 'm4a')
+                        bitrate = info.get('abr') or info.get('tbr') or 128
+                        title = info.get('title', '')
+                        uploader = info.get('uploader', '')
+                        thumbnail = info.get('thumbnail') or f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+                        duration = info.get('duration', 0)
 
-                result = {
-                    'stream_url': stream_url,
-                    'format': ext,
-                    'bitrate': bitrate,
-                    'title': title,
-                    'artist': uploader,
-                    'thumbnail': thumbnail,
-                    'duration': duration,
-                    'expires_at': now + 14400
-                }
-                self._stream_cache[video_id] = result
-                return result
-        except Exception as e:
-            print(f"[YTMusic] Stream extraction error for {video_id}: {e}")
-            return {'error': str(e)}
+                        result = {
+                            'stream_url': stream_url,
+                            'http_headers': dict(info.get('http_headers') or {}),
+                            'format': ext,
+                            'bitrate': bitrate,
+                            'title': title,
+                            'artist': uploader,
+                            'thumbnail': thumbnail,
+                            'duration': duration,
+                            'expires_at': now + 14400
+                        }
+                        self._stream_cache[video_id] = result
+                        return result
+                except Exception as e:
+                    last_err = e
+                    continue
+
+            print(f"[YTMusic] Stream extraction error for {video_id}: {last_err}")
+            return {'error': str(last_err)}
 
     def get_explore(self) -> Dict[str, Any]:
         """Fetch trending tracks, top music charts, and new releases."""

@@ -451,15 +451,26 @@ class CordPlayer {
     this.audio.addEventListener('play', () => {
       this.isPlaying = true;
       this.playIcon.innerText = 'pause';
+      this.syncDiscordRPC();
+    });
+    this.audio.addEventListener('playing', () => {
+      this._switchingTrack = false;
+      this.isPlaying = true;
+      this.playIcon.innerText = 'pause';
+      if (this.currentTrack) {
+        this.updateNowPlayingUI(this.currentTrack);
+      }
       this.setupWebAudio();
       this.syncDiscordRPC();
     });
     this.audio.addEventListener('pause', () => {
+      if (this._switchingTrack) return;
       this.isPlaying = false;
       this.playIcon.innerText = 'play_arrow';
       this.syncDiscordRPC();
     });
     this.audio.addEventListener('error', (e) => {
+      this._switchingTrack = false;
       console.log('Audio element error:', e);
     });
 
@@ -1190,6 +1201,9 @@ class CordPlayer {
           e.stopPropagation();
           if (item.artist) this.openArtistProfile(item.artist);
         });
+        card.addEventListener('mouseenter', () => {
+          if (item && item.id) this.prefetchTracks([item.id]);
+        });
         card.addEventListener('click', () => {
           this.playTrack(item, [item, ...items.slice(idx + 1)]);
         });
@@ -1674,7 +1688,8 @@ class CordPlayer {
 
     // Set UI Meta
     heroTitle.innerText = collectionData.title || 'Untitled Collection';
-    heroCover.src = collectionData.cover || collectionData.thumbnail || (collectionData.tracks && collectionData.tracks[0] && collectionData.tracks[0].thumbnail) || '/assets/avatars/music.svg';
+    const explicitHeroCover = isCustom ? (collectionData.cover || '') : (collectionData.cover || collectionData.thumbnail || '');
+    this._applyHeroCollage(heroCover ? heroCover.parentElement : null, heroCover, explicitHeroCover, collectionData.tracks || []);
     heroBadge.innerText = (isCustom ? 'CUSTOM PLAYLIST' : (collectionData.type || type)).toUpperCase();
     heroAuthor.innerText = collectionData.artist || collectionData.author || 'Cord Player';
     heroYear.innerText = collectionData.year ? `${collectionData.year}` : '';
@@ -1962,11 +1977,11 @@ class CordPlayer {
       const card = document.createElement('div');
       card.className = 'music-card';
       const count = pl.tracks ? pl.tracks.length : 0;
-      const thumbSrc = pl.cover || (pl.tracks && pl.tracks[0] && pl.tracks[0].thumbnail) || '/assets/avatars/music.svg';
+      const coverHtml = this._buildCoverMarkup(pl.cover, pl.tracks, pl.title);
 
       card.innerHTML = `
         <div class="card-thumb-wrap">
-          <img src="${thumbSrc}" alt="${pl.title}" loading="lazy" onerror="this.onerror=null;this.src='/assets/avatars/music.svg'">
+          ${coverHtml}
           <span class="release-type-badge">${count} ${count === 1 ? 'Track' : 'Tracks'}</span>
           <div class="card-play-overlay">
             <button class="play-circle-btn"><span class="material-symbols-rounded">play_arrow</span></button>
@@ -2294,10 +2309,10 @@ class CordPlayer {
         const item = document.createElement('div');
         item.className = 'playlist-pick-item';
         const count = pl.tracks ? pl.tracks.length : 0;
-        const thumbSrc = pl.cover || (pl.tracks && pl.tracks[0] && pl.tracks[0].thumbnail) || '/assets/avatars/music.svg';
+        const thumbMarkup = this._buildCoverMarkup(pl.cover, pl.tracks, pl.title, 'playlist-pick-thumb');
         
         item.innerHTML = `
-          <img src="${thumbSrc}" class="playlist-pick-thumb" alt="${pl.title}" onerror="this.onerror=null;this.src='/assets/avatars/music.svg'">
+          ${thumbMarkup}
           <div class="playlist-pick-title">${pl.title}</div>
           <div class="playlist-pick-count">${count} tracks</div>
         `;
@@ -2366,6 +2381,9 @@ class CordPlayer {
       this.recommendedTracks = data.recommendations || [];
       if (this.madeForYouGrid) {
         this.renderCards(this.recommendedTracks, this.madeForYouGrid);
+      }
+      if (this.recommendedTracks.length > 0) {
+        this.prefetchTracks(this.recommendedTracks.slice(0, 3).map(t => t.id));
       }
     } catch (e) {
       console.log('Recs load error:', e);
@@ -2493,6 +2511,9 @@ class CordPlayer {
           this.openCollection(item, item.type || 'album');
         });
       } else {
+        card.addEventListener('mouseenter', () => {
+          if (item && item.id) this.prefetchTracks([item.id]);
+        });
         card.addEventListener('click', () => {
           this.playTrack(item, [item, ...items.slice(idx + 1)]);
         });
@@ -2501,8 +2522,24 @@ class CordPlayer {
     });
   }
 
+  prefetchTracks(videoIds) {
+    if (!this._prefetchedIds) this._prefetchedIds = new Set();
+    const fresh = (videoIds || []).filter(id => id && !this._prefetchedIds.has(id)).slice(0, 4);
+    if (fresh.length === 0) return;
+    fresh.forEach(id => this._prefetchedIds.add(id));
+    fetch('/api/prefetch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids: fresh })
+    }).catch(() => {});
+  }
+
   async playTrack(track, upcomingList = null) {
     if (!track || !track.id) return;
+    const seq = (this._playSeq || 0) + 1;
+    this._playSeq = seq;
+    this._switchingTrack = true;
+
     this.currentTrack = track;
     this.updateNowPlayingUI(track);
     this.trackHistory(track);
@@ -2515,28 +2552,65 @@ class CordPlayer {
 
     try {
       this.currentTitle.innerText = `Loading "${track.title}"...`;
-      this.audio.pause();
-      this.audio.src = `/api/audio/${track.id}`;
-      this.audio.load();
-      
+      this.isPlaying = true;
+      this.playIcon.innerText = 'pause';
+
+      // Init WebAudio before setting src so createMediaElementSource never glitches mid-playback
+      this.setupWebAudio();
       if (this.audioCtx && this.audioCtx.state === 'suspended') {
         try { await this.audioCtx.resume(); } catch (err) {}
       }
 
-      const p = this.audio.play();
-      if (p !== undefined) {
-        p.catch(e => {
-          console.log('Audio play catch:', e);
-        });
-      }
-      this.isPlaying = true;
-      this.playIcon.innerText = 'pause';
-      this.updateNowPlayingUI(track);
+      if (seq !== this._playSeq) return;
+      this.audio.src = `/api/audio/${track.id}`;
+
+      const attemptPlay = async () => {
+        if (seq !== this._playSeq) return;
+        try {
+          await this.audio.play();
+          if (seq === this._playSeq) {
+            this._switchingTrack = false;
+            this.isPlaying = true;
+            this.playIcon.innerText = 'pause';
+            this.updateNowPlayingUI(track);
+          }
+        } catch (err) {
+          if (seq !== this._playSeq) return;
+          console.log('Audio play retry on canplay:', err && err.name);
+          const onReady = async () => {
+            if (seq !== this._playSeq) return;
+            try {
+              await this.audio.play();
+              this._switchingTrack = false;
+              this.isPlaying = true;
+              this.playIcon.innerText = 'pause';
+              this.updateNowPlayingUI(track);
+            } catch (e2) {
+              this._switchingTrack = false;
+              if (this.audio.paused) {
+                this.isPlaying = false;
+                this.playIcon.innerText = 'play_arrow';
+              }
+            }
+          };
+          this.audio.addEventListener('canplay', onReady, { once: true });
+        }
+      };
+
+      attemptPlay();
       this.updateMediaSession(track);
       this.loadLyrics(track);
       this.fetchRadioUpNext(track.id);
       this.saveSession();
+
+      // Warm up next 2 songs in queue so Next / Auto-Play starts instantly
+      const nextIds = (this.queue || [])
+        .slice(this.currentIndex + 1, this.currentIndex + 3)
+        .map(t => t && t.id)
+        .filter(Boolean);
+      if (nextIds.length > 0) this.prefetchTracks(nextIds);
     } catch (e) {
+      this._switchingTrack = false;
       console.error('Streaming error:', e);
       this.updateNowPlayingUI(track);
     }
@@ -2553,7 +2627,8 @@ class CordPlayer {
 
   togglePlay() {
     if (!this.audio.src) {
-      if (this.queue.length > 0) this.playTrack(this.queue[0]);
+      if (this.currentTrack && this.currentTrack.id) this.playTrack(this.currentTrack);
+      else if (this.queue.length > 0) this.playTrack(this.queue[0]);
       else if (this.trendingTracks && this.trendingTracks.length > 0) this.playTrack(this.trendingTracks[0]);
       return;
     }
@@ -3339,8 +3414,7 @@ class CordPlayer {
         this.currentIndex = 0;
         this.updateNowPlayingUI(session.track);
         this.renderQueue();
-        this.audio.src = `/api/audio/${session.track.id}`;
-        this.audio.load();
+        this.prefetchTracks([session.track.id]);
       }
     } catch (e) {
       console.log('Session restore note:', e);
@@ -3628,6 +3702,109 @@ class CordPlayer {
     }
   }
 
+  _extractMixThumbs(tracks) {
+    const seen = new Set();
+    const thumbs = [];
+    for (const t of (tracks || [])) {
+      if (!t) continue;
+      const ytFallback = t.id ? `https://i.ytimg.com/vi/${t.id}/hqdefault.jpg` : '';
+      const src = t.thumbnail || ytFallback;
+      if (src && !seen.has(src)) {
+        seen.add(src);
+        thumbs.push({ src, fallback: ytFallback || '/assets/avatars/music.svg' });
+        if (thumbs.length >= 4) break;
+      }
+    }
+    return thumbs;
+  }
+
+  _buildCoverMarkup(explicitCover, tracks, altTitle = '', extraClass = '') {
+    const cleanCover = (explicitCover || '').trim();
+    const cls = extraClass ? ` class="${extraClass}"` : '';
+    if (cleanCover) {
+      return `<img src="${cleanCover}"${cls} alt="${altTitle}" loading="lazy" onerror="this.onerror=null;this.src='/assets/avatars/music.svg'">`;
+    }
+    const thumbs = this._extractMixThumbs(tracks);
+    if (thumbs.length >= 2) {
+      const tiles = Array.from({ length: 4 }, (_, i) => thumbs[i % thumbs.length]);
+      const gridCls = extraClass ? `playlist-collage-grid ${extraClass}` : 'playlist-collage-grid';
+      return `<div class="${gridCls}">${tiles.map(t => `<img src="${t.src}" alt="" loading="lazy" onerror="this.onerror=null;this.src='${t.fallback}'">`).join('')}</div>`;
+    }
+    const singleSrc = (thumbs[0] && thumbs[0].src) || '/assets/avatars/music.svg';
+    const singleFb = (thumbs[0] && thumbs[0].fallback) || '/assets/avatars/music.svg';
+    return `<img src="${singleSrc}"${cls} alt="${altTitle}" loading="lazy" onerror="this.onerror=null;this.src='${singleFb}'">`;
+  }
+
+  _applyHeroCollage(artWrap, heroImg, explicitCover, tracks) {
+    if (!artWrap || !heroImg) return;
+    const oldGrid = artWrap.querySelector('.playlist-collage-grid');
+    if (oldGrid) oldGrid.remove();
+
+    const cleanCover = (explicitCover || '').trim();
+    const thumbs = this._extractMixThumbs(tracks);
+    if (!cleanCover && thumbs.length >= 2) {
+      heroImg.style.display = 'none';
+      const tiles = Array.from({ length: 4 }, (_, i) => thumbs[i % thumbs.length]);
+      const grid = document.createElement('div');
+      grid.className = 'playlist-collage-grid';
+      grid.innerHTML = tiles.map(t => `<img src="${t.src}" alt="" onerror="this.onerror=null;this.src='${t.fallback}'">`).join('');
+      artWrap.prepend(grid);
+    } else {
+      heroImg.style.display = 'block';
+      heroImg.src = cleanCover || (thumbs[0] && thumbs[0].src) || '/assets/avatars/music.svg';
+    }
+  }
+
+  _applyMixCollage(coverEl, tracks) {
+    if (!coverEl) return;
+    let collageEl = coverEl.querySelector('.auto-mix-collage');
+    const thumbs = this._extractMixThumbs(tracks);
+    if (thumbs.length === 0) {
+      if (collageEl) collageEl.remove();
+      return;
+    }
+
+    if (!collageEl) {
+      collageEl = document.createElement('div');
+      collageEl.className = 'auto-mix-collage';
+      coverEl.prepend(collageEl);
+    }
+
+    let tiles = thumbs;
+    if (thumbs.length >= 2 && thumbs.length < 4) {
+      tiles = Array.from({ length: 4 }, (_, i) => thumbs[i % thumbs.length]);
+    }
+    collageEl.classList.toggle('single-cover', thumbs.length === 1);
+    collageEl.innerHTML = tiles.map(t => `<img src="${t.src}" alt="" onerror="this.onerror=null;this.src='${t.fallback}'">`).join('');
+  }
+
+  async _hydrateMixCollage(mix, coverEl) {
+    if (mix._hydrating) return;
+    mix._hydrating = true;
+    const rawQuery = (mix.title || '').replace(/^Daily Mix:\s*/i, '').replace(/[^\w\s&'-]/g, ' ').trim();
+    const q = rawQuery ? `${rawQuery} songs` : 'trending music hits';
+    try {
+      const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&filter=songs`);
+      if (!res.ok) return;
+      const data = await res.json();
+      const fetched = (data.results || data || []).slice(0, 20);
+      if (fetched.length > 0) {
+        const existingIds = new Set((mix.tracks || []).map(t => t && t.id).filter(Boolean));
+        const merged = [...(mix.tracks || [])];
+        for (const item of fetched) {
+          if (item && item.id && !existingIds.has(item.id)) {
+            existingIds.add(item.id);
+            merged.push(item);
+          }
+        }
+        mix.tracks = merged;
+        this._applyMixCollage(coverEl, mix.tracks);
+      }
+    } catch (e) {
+      // Keep gradient cover gracefully if offline
+    }
+  }
+
   renderAutoMixes(mixes, container) {
     if (!container || !mixes || mixes.length === 0) return;
     container.innerHTML = '';
@@ -3639,6 +3816,7 @@ class CordPlayer {
 
       card.innerHTML = `
         <div class="auto-mix-cover ${mix.gradClass || 'grad-daily1'}">
+          <div class="auto-mix-scrim"></div>
           <span class="auto-mix-badge">${mix.badge || 'MIX'}</span>
           <button class="auto-mix-play-btn" title="Play ${mix.title}">
             <span class="material-symbols-rounded">play_arrow</span>
@@ -3649,6 +3827,12 @@ class CordPlayer {
           <p>${mix.description || trackCountLabel}</p>
         </div>
       `;
+
+      const coverEl = card.querySelector('.auto-mix-cover');
+      this._applyMixCollage(coverEl, mix.tracks);
+      if (this._extractMixThumbs(mix.tracks).length < 4) {
+        this._hydrateMixCollage(mix, coverEl);
+      }
 
       // Play button action
       card.querySelector('.auto-mix-play-btn')?.addEventListener('click', async (e) => {

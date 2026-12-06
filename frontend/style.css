@@ -2673,6 +2673,31 @@ body.theme-dark .slider-wrapper {
   height: 36px;
   border-radius: var(--radius-sm);
   object-fit: cover;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.playlist-collage-grid {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 2px;
+  background: var(--bg-surface-elevated);
+}
+
+.playlist-collage-grid.playlist-pick-thumb {
+  width: 36px;
+  height: 36px;
+  gap: 1px;
+}
+
+.playlist-collage-grid img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
 }
 
 .playlist-pick-title {
@@ -2822,6 +2847,42 @@ body.frameless-mode.is-maximized {
   box-shadow: inset 0 -40px 60px rgba(0, 0, 0, 0.65);
 }
 
+.auto-mix-collage {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  gap: 2px;
+  z-index: 0;
+  background: rgba(0, 0, 0, 0.25);
+}
+
+.auto-mix-collage.single-cover {
+  grid-template-columns: 1fr;
+  grid-template-rows: 1fr;
+}
+
+.auto-mix-collage img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  transition: transform 0.35s ease;
+}
+
+.auto-mix-card:hover .auto-mix-collage img {
+  transform: scale(1.04);
+}
+
+.auto-mix-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(180deg, rgba(0, 0, 0, 0.44) 0%, rgba(0, 0, 0, 0.06) 46%, rgba(0, 0, 0, 0.68) 100%);
+  z-index: 1;
+  pointer-events: none;
+}
+
 .auto-mix-badge {
   position: absolute;
   top: 10px;
@@ -2836,6 +2897,7 @@ body.frameless-mode.is-maximized {
   padding: 4px 8px;
   border-radius: 6px;
   border: 1px solid rgba(255, 255, 255, 0.15);
+  z-index: 2;
 }
 
 .auto-mix-play-btn {
@@ -2856,6 +2918,7 @@ body.frameless-mode.is-maximized {
   transform: translateY(8px) scale(0.9);
   transition: all 0.22s cubic-bezier(0.4, 0, 0.2, 1);
   cursor: pointer;
+  z-index: 2;
 }
 
 .auto-mix-card:hover .auto-mix-play-btn {
